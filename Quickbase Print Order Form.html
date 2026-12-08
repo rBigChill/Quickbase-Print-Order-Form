@@ -1,0 +1,341 @@
+<html>
+<head>
+    <title>Generate Warehouse Order Form</title>
+
+    <script src="https://unpkg.com/pdf-lib"></script>
+
+</head>
+
+<body>
+
+<div id="status">Working...</div>
+
+<script>
+
+(async () => {
+
+    const status = document.getElementById("status");
+
+    try {
+
+        const params = new URLSearchParams(window.location.search);
+        const orderId = params.get("orderId");
+        const customerId = params.get("customerId");
+
+        if (!orderId) {
+            throw new Error("Missing orderId.");
+        }
+
+        if (!customerId) {
+            throw new Error("Missing customerId.");
+        }
+
+        const documentsTable = "";
+        const appToken = "";
+        const userToken = "";
+        const realm = "";
+        const ordersTableId = "";
+        const lineItemsTableId = "";
+        const RELATED_ORDER_FID = 6;
+        const TICKET_TYPE_FID = 491;
+        const DOCUMENT_FILE_FID = 7;
+        const DOCUMENT_CUSTOMER_FID = 9;
+        const DOCUMENT_ORDER_FID = 19;
+        const DOCUMENT_NAME_FID = 6;
+        const POWDERCOAT = 496;
+        const templateMap = {
+            "Main": 20,
+            "Wheel": 16,
+            "Cap": 17,
+            "Accessories": 15,
+            "Powdercoat": 19,
+            "Warehouse": 21
+        };
+        const FORM = {
+        	"Main": true,
+        	"Wheel": false,
+        	"Cap": false,
+        	"Accessories": false,
+        	"Powdercoat": false,
+        	"Warehouse": false,
+        };
+
+        const { PDFDocument } = PDFLib;
+
+        function setStatus(message) {
+            console.log(message);
+            status.textContent = message;
+        }
+
+        async function queryLineItems() {
+
+            setStatus("Checking warehouse ticket types...");
+
+            const response = await fetch(
+                "https://api.quickbase.com/v1/records/query",
+                {
+                    method: "POST",
+                    headers: {
+                        "QB-Realm-Hostname": `${realm}.quickbase.com`,
+                        "Authorization": `QB-USER-TOKEN ${userToken}`,
+                        "Content-Type": "application/json"
+                    },
+                    body: JSON.stringify({
+                        from: lineItemsTableId,
+                        select: [
+                            RELATED_ORDER_FID,
+                            TICKET_TYPE_FID,
+                            POWDERCOAT
+                        ],
+                        where:
+                            `{${RELATED_ORDER_FID}.EX.${orderId}}`
+                    })
+                }
+            );
+
+            if (!response.ok) {
+                const errorText = await response.text();
+                throw new Error(
+                    `Unable to retrieve line items. HTTP ${response.status}. ${errorText}`
+                );
+            }
+
+            const data = await response.json();
+
+            if (!data.data || data.data.length === 0) {
+                throw new Error(
+                    `No line items were found for Order ${orderId}.`
+                );
+            }
+
+            return data.data;
+        }
+
+        function getRequiredTemplates(lineItems) {
+
+            const templates = new Set();
+
+            for (const lineItem of lineItems) {
+
+                const ticketType = lineItem[String(TICKET_TYPE_FID)]?.value?.toString().trim();
+
+                if (!ticketType) {
+                    continue;
+                }
+                
+                if (ticketType === "Wheel") {
+                    FORM["Wheel"] = true;
+                    FORM["Warehouse"] = true;
+                } else if (ticketType === "Raw" || ticketType === "Drive") {
+                    FORM["Wheel"] = true;
+                } else {
+                    FORM[ticketType] = true;
+                }
+                
+            }
+            
+            if (lineItems[0][String(POWDERCOAT)]?.value?.toString().trim() === 'true') {FORM["Powdercoat"] = true}
+            
+            for (const [key, value] of Object.entries(FORM)) {
+                if (value === true) {
+                
+                    const templateId = templateMap[key];
+    
+                    if (!templateId) {
+                        console.warn(`No template configured for ticket type: ${ticketType}`);
+                        continue;
+                    }
+    
+                    templates.add(templateId);
+                }
+            }
+
+            if (templates.size === 0) {
+                throw new Error("No valid warehouse document templates were found.");
+            }
+            
+            return Array.from(templates)
+            
+        }
+
+        async function generateTemplatePdf(templateId) {
+
+            const url =
+                `https://api.quickbase.com/v1/docTemplates/${templateId}/generate` +
+                `?tableId=${ordersTableId}` +
+                `&realm=${encodeURIComponent(realm)}` +
+                `&filename=WarehouseOrderForm` +
+                `&format=pdf` +
+                `&recordId=${encodeURIComponent(orderId)}`;
+
+            const response = await fetch(
+                url,
+                {
+                    method: "GET",
+                    headers: {
+                        "QB-Realm-Hostname": `${realm}.quickbase.com`,
+                        "Authorization": `QB-USER-TOKEN ${userToken}`
+                    }
+                }
+            );
+
+            if (!response.ok) {
+
+                const errorText = await response.text();
+
+                throw new Error(`Template ${templateId} failed. HTTP ${response.status}. ${errorText}`);
+            }
+
+            return await response.arrayBuffer();
+        }
+
+        async function mergeTemplates(templateIds) {
+
+            const mergedPdf = await PDFDocument.create();
+
+            for (let i = 0; i < templateIds.length; i++) {
+
+                const templateId = templateIds[i];
+                
+                setStatus(`Generating document ${i + 1} of ${templateIds.length}...`);
+                
+                const pdfArrayBuffer = await generateTemplatePdf(templateId);
+                const sourcePdf = await PDFDocument.load(pdfArrayBuffer);
+                const pageIndices = sourcePdf.getPageIndices();
+                const copiedPages = await mergedPdf.copyPages(sourcePdf, pageIndices);
+
+                for (const page of copiedPages) {
+                    mergedPdf.addPage(page);
+                }
+            }
+
+            return await mergedPdf.save();
+        }
+
+        async function createDocumentRecord() {
+
+            setStatus("Creating Warehouse Order Form record...");
+
+            const addUrl =
+                `/db/${documentsTable}` +
+                `?a=API_AddRecord` +
+                `&apptoken=${encodeURIComponent(appToken)}` +
+                `&_fid_${DOCUMENT_ORDER_FID}=${encodeURIComponent(orderId)}` +
+                `&_fid_${DOCUMENT_CUSTOMER_FID}=${encodeURIComponent(customerId)}` +
+                `&_fid_${DOCUMENT_NAME_FID}=${encodeURIComponent("Warehouse Order Form")}`;
+
+            const response = await fetch(addUrl);
+            const responseText = await response.text();
+            const parser = new DOMParser();
+            const xml = parser.parseFromString(responseText, "text/xml");
+            const errorCode = xml.querySelector("errcode")?.textContent;
+            const errorText = xml.querySelector("errtext")?.textContent;
+
+            if (errorCode && errorCode !== "0") {
+                throw new Error(`Quickbase AddRecord error ${errorCode}: ${errorText}`);
+            }
+
+            const rid = xml.querySelector("rid")?.textContent;
+
+            if (!rid) {
+                throw new Error("Unable to create the Warehouse Order Form document record.");
+            }
+            return rid;
+        }
+
+        function uint8ArrayToBase64(bytes) {
+
+            const chunkSize = 0x8000;
+
+            let binary = "";
+
+            for (let i = 0; i < bytes.length; i += chunkSize) {
+
+                const chunk = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+
+                binary += String.fromCharCode.apply(null, chunk);
+            }
+
+            return btoa(binary);
+        }
+
+        async function uploadPdf(documentRecordId, pdfBytes) {
+
+            setStatus("Uploading merged Warehouse Order Form...");
+
+            const base64 = uint8ArrayToBase64(pdfBytes);
+            
+            const uploadBody =
+                `<qdbapi>` +
+                    `<apptoken>${appToken}</apptoken>` +
+                    `<rid>${documentRecordId}</rid>` +
+                    `<field fid="${DOCUMENT_FILE_FID}" filename="WarehouseOrderForm.pdf">` +
+                        `${base64}` +
+                    `</field>` +
+                `</qdbapi>`;
+
+            const response = await fetch(
+                `/db/${documentsTable}?a=API_UploadFile`,
+                {
+                    method: "POST",
+                    headers: {
+                        "Content-Type": "text/xml"
+                    },
+                    body: uploadBody
+                }
+            );
+
+            const responseText = await response.text();
+            const parser = new DOMParser();
+            const xml = parser.parseFromString(responseText, "text/xml");
+            const errorCode = xml.querySelector("errcode")?.textContent;
+            const errorText = xml.querySelector("errtext")?.textContent;
+
+            if (errorCode && errorCode !== "0") {
+
+                throw new Error(`Quickbase UploadFile error ${errorCode}: ${errorText}`);
+            }
+        }
+
+        function openPdf(pdfBytes) {
+
+            setStatus("Opening PDF...");
+
+            const pdfBlob =
+                new Blob(
+                    [pdfBytes],
+                    {
+                        type: "application/pdf"
+                    }
+                );
+
+            const pdfUrl = URL.createObjectURL(pdfBlob);
+
+            window.location.href = pdfUrl;
+        }
+
+        const lineItems = await queryLineItems();
+        console.log("Line Items:",lineItems);
+        const templateIds = getRequiredTemplates(lineItems);
+        console.log("Templates:",templateIds);
+        const mergedPdfBytes = await mergeTemplates(templateIds);
+        const documentRecordId = await createDocumentRecord();
+
+        await uploadPdf(documentRecordId, mergedPdfBytes);
+
+        openPdf(mergedPdfBytes);
+
+    }
+    catch (error) {
+
+        console.error(error);
+
+        status.textContent =
+            `ERROR: ${error.message}`;
+    }
+
+})();
+</script>
+
+</body>
+</html>
